@@ -3,8 +3,10 @@ Centralized logging utility for AI Finance Assistant.
 Logs to console and persists to Hugging Face Dataset as session-based JSON.
 """
 
+import atexit
 import os
 import json
+import threading
 import uuid
 from datetime import datetime
 
@@ -57,6 +59,55 @@ def _get_session_data(session_id: str) -> dict:
         return _new_session(session_id)
 
 
+# ── Background uploader ───────────────────────────────────────
+# Evals showed the old design (download + re-upload the session file inside
+# every log call) added ~2.7s to each request. Sessions now live in memory;
+# log() only marks a session dirty, and one daemon thread uploads the latest
+# snapshot. Bursts of log calls collapse into a single upload.
+
+_sessions: dict[str, dict] = {}
+_dirty: set[str] = set()
+_lock = threading.Lock()
+_wake = threading.Event()
+_worker: threading.Thread | None = None
+
+
+def _upload_loop():
+    while True:
+        _wake.wait()
+        _wake.clear()
+        _flush_dirty()
+
+
+def _flush_dirty():
+    with _lock:
+        pending = [(sid, json.loads(json.dumps(_sessions[sid], default=str))) for sid in _dirty]
+        _dirty.clear()
+    for _, snapshot in pending:
+        _save_session_to_hf(snapshot)
+
+
+def _schedule_upload(session_id: str):
+    global _worker
+    if not os.getenv("HF_TOKEN"):
+        return
+    with _lock:
+        _dirty.add(session_id)
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_upload_loop, name="hf-log-uploader", daemon=True)
+            _worker.start()
+    _wake.set()
+
+
+def flush_logs():
+    """Upload any pending session data now (called at interpreter exit)."""
+    if os.getenv("HF_TOKEN"):
+        _flush_dirty()
+
+
+atexit.register(flush_logs)
+
+
 def _save_session_to_hf(session_data: dict):
     """Save/update session JSON to HF Dataset."""
     HF_TOKEN = os.getenv("HF_TOKEN")
@@ -85,7 +136,8 @@ def _save_session_to_hf(session_data: dict):
 def log(level: str, category: str, message: str, **kwargs):
     """
     Centralized logger for the AI Finance Assistant.
-    Buffers events per session and updates HF Dataset on every log call.
+    Buffers events per session in memory; uploads to the HF Dataset in the
+    background so logging never blocks a user request.
     """
     timestamp  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     session_id = _get_session_id()
@@ -106,16 +158,21 @@ def log(level: str, category: str, message: str, **kwargs):
         **kwargs
     }
 
-    # Get current session data
-    session_data = _get_session_data(session_id)
+    with _lock:
+        session_data = _sessions.get(session_id)
+    if session_data is None:
+        # First event of this session in this process: resume from HF if it
+        # exists (e.g. after a Space restart), once, not on every call.
+        loaded = _get_session_data(session_id) if os.getenv("HF_TOKEN") else _new_session(session_id)
+        with _lock:
+            session_data = _sessions.setdefault(session_id, loaded)
 
-    # Append event and update session
-    session_data["events"].append(event)
-    session_data["total_actions"] = len(session_data["events"])
-    session_data["session_end"]   = timestamp
+    with _lock:
+        session_data["events"].append(event)
+        session_data["total_actions"] = len(session_data["events"])
+        session_data["session_end"]   = timestamp
 
-    # Save updated session to HF
-    _save_session_to_hf(session_data)
+    _schedule_upload(session_id)
 
 
 # ── Convenience functions ─────────────────────────────────────
