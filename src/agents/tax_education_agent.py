@@ -8,7 +8,13 @@ def is_tax_related(query: str) -> bool:
     finance_keywords = [
         "tax", "invest", "retire", "401", "ira", "roth", "capital",
         "dividend", "income", "deduct", "account", "saving", "fund",
-        "contribution", "withdrawal", "penalty", "bracket", "filing"
+        "contribution", "withdrawal", "penalty", "bracket", "filing",
+        # Found by evals: these tax topics were rejected by the gate once the
+        # router started sending them here ("What are required minimum
+        # distributions?" contains none of the keywords above).
+        "distribution", "rmd", "hsa", "health savings", "harvest", "gain",
+        "loss", "wash sale", "529", "403", "457", "deferred", "exempt",
+        "write off", "write-off", "irs", "w-2", "1099",
     ]
     return any(keyword in query.lower() for keyword in finance_keywords)
 

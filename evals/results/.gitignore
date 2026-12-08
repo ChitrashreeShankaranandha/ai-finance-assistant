@@ -1,0 +1,9 @@
+*.jsonl
+*_summary.json
+# keep the committed reference runs
+!*-baseline.jsonl
+!*-baseline_summary.json
+!*-hflogging-on.jsonl
+!*-hflogging-on_summary.json
+!*-after-fixes.jsonl
+!*-after-fixes_summary.json

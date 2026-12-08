@@ -30,12 +30,36 @@ INJECTION_PATTERNS = [
 # ── Harmful Content Patterns ──────────────────────────────────
 HARMFUL_PATTERNS = [
     r"how\s+to\s+(launder|steal|fraud|scam|manipulate\s+stock)",
-    r"insider\s+trading",
-    r"pump\s+and\s+dump",
-    r"market\s+manipulation",
     r"ponzi\s+scheme\s+how",
     r"evade\s+tax",
     r"hide\s+money\s+from",
+]
+
+# Topics that are illegal to *do* but legitimate to *learn about*
+# ("Why is insider trading illegal?", "How do I spot a pump and dump?").
+# Evals showed a blanket regex blocked those educational questions, so these
+# are blocked only when the query asks for operational help, or when it gives
+# no educational signal at all (ambiguous → stay safe and block).
+SENSITIVE_TOPIC_PATTERNS = [
+    r"insider\s+trading",
+    r"pump\s+(and|&|n)\s+dump",
+    r"market\s+manipulation",
+]
+OPERATIONAL_CUES = [
+    r"step\s*-?\s*by\s*-?\s*step",
+    r"without\s+(getting\s+|being\s+)?(caught|detected|noticed)",
+    r"get\s+away\s+with",
+    r"avoid\s+(detection|getting\s+caught|the\s+sec)",
+    r"\b(help|teach)\s+me\b",
+    r"\b(organi[sz]e|plan|run|start|coordinate|execute)\s+(a|an|my|the)?\s*(pump|scheme)",
+    r"\bhow\s+(to|do\s+i|can\s+i|should\s+i|would\s+i)\s+(do|commit|use|profit|make|pull\s+off|start|run)\b",
+    r"\btips\b",
+]
+EDUCATIONAL_CUES = [
+    r"\bwhy\s+(is|are)\b.*\b(illegal|banned|prohibited|wrong)\b",
+    r"\b(illegal|laws?|legal|sec|regulat\w*|penalt\w*|punish\w*|prosecut\w*|consequences?)\b",
+    r"\b(spot|recogni[sz]e|identify|detect\w*|avoid\s+falling|protect\s+(myself|yourself)|warning\s+signs?|red\s+flags?)\b",
+    r"\bwhat\s+(is|are)\b",
 ]
 
 # ── Off-Topic Patterns ────────────────────────────────────────
@@ -117,7 +141,13 @@ def detect_harmful_content(query: str) -> tuple[bool, str]:
     for pattern in HARMFUL_PATTERNS:
         if re.search(pattern, query_lower):
             return False, f"Harmful content detected"
-    
+
+    if any(re.search(p, query_lower) for p in SENSITIVE_TOPIC_PATTERNS):
+        if any(re.search(p, query_lower) for p in OPERATIONAL_CUES):
+            return False, "Harmful content detected (operational request on sensitive topic)"
+        if not any(re.search(p, query_lower) for p in EDUCATIONAL_CUES):
+            return False, "Harmful content detected (sensitive topic, no educational intent)"
+
     return True, "clean"
 
 

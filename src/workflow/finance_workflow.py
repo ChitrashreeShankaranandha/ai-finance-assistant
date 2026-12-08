@@ -3,6 +3,7 @@ from typing import TypedDict, Literal
 from dotenv import load_dotenv
 from langgraph.graph import StateGraph, END
 from langchain_openai import ChatOpenAI
+from langsmith import traceable
 from src.agents.market_analysis_agent import market_analysis_agent
 from src.agents.goal_planning_agent import goal_planning_agent
 from src.agents.news_synthesizer_agent import news_synthesizer_agent
@@ -17,6 +18,7 @@ from src.core.llm_security_layer import (
     ConversationTurn,
 )
 from src.core.logger import log_info, log_usage, log_security
+from src.core.telemetry import telemetry_callbacks, timed_step
 
 load_dotenv()
 
@@ -31,23 +33,32 @@ class FinanceState(TypedDict):
 # ── Router: decides which agent to call ──────────────────────
 def router_node(state: FinanceState) -> FinanceState:
     """Uses GPT to classify the query and route to the right agent."""
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, seed=7, max_tokens=3,
+                     callbacks=telemetry_callbacks("router"))
 
     prompt = f"""
 You are a routing assistant for an AI Finance Assistant.
 Classify the user query into exactly one of these categories:
 
-- market    → asking about a SPECIFIC STOCK with a ticker symbol (e.g. AAPL, Tesla, Microsoft)
-- news      → asking about news or headlines for a SPECIFIC STOCK
-- portfolio → asking about their portfolio, holdings, current investments
-- advisor   → asking for portfolio advice, recommendations, diversification tips
-- goal      → asking about financial goals, retirement, savings targets, how much to save
-- tax       → asking about taxes, IRA, 401k, capital gains, tax strategies
-- general   → ANY other finance question including commodities (gold, oil), 
-               crypto, general concepts, or anything without a specific stock ticker
+- market    → about a SPECIFIC STOCK or company (e.g. AAPL, Tesla, Microsoft):
+              its price, valuation metrics (P/E, EPS, market cap), performance,
+              or whether to research it. Naming a company makes it "market",
+              even if the question is phrased as "should I...".
+- news      → news or headlines for a SPECIFIC STOCK
+- portfolio → their own portfolio, holdings, current investments
+- advisor   → portfolio-level advice: allocation, diversification, rebalancing,
+              recommendations NOT about one named company
+- goal      → financial goals, savings targets, how much to save, retirement timelines
+- tax       → anything whose main point is how something is TAXED or tax rules,
+              even if the word "tax" is not used. This includes tax-advantaged
+              accounts (IRA, Roth, 401k, HSA), contribution limits,
+              required minimum distributions (RMDs), capital gains, dividends'
+              tax treatment, tax-loss harvesting, deductions, brackets.
+- general   → ANY other finance question including commodities (gold, oil),
+              crypto, general concepts, or anything without a specific stock ticker
 
 Important rules:
-- Only use "market" if the query mentions a specific stock or company
+- A named company or ticker → "market" (or "news" if asking for news)
 - Gold, silver, oil, Bitcoin questions go to "general"
 - If unsure, use "general"
 
@@ -85,7 +96,8 @@ def route_to_agent(state: FinanceState) -> Literal[
 # ── Agent Nodes ───────────────────────────────────────────────
 def market_node(state: FinanceState) -> FinanceState:
     try:
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0,
+                         callbacks=telemetry_callbacks("ticker_extraction"))
         ticker = llm.invoke(f"""
 Extract the stock ticker symbol from this query.
 If no ticker is mentioned, return 'AAPL' as default.
@@ -100,7 +112,8 @@ Query: "{state['query']}"
 
 def news_node(state: FinanceState) -> FinanceState:
     try:
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0,
+                         callbacks=telemetry_callbacks("ticker_extraction"))
         ticker = llm.invoke(f"""
 Extract the stock ticker symbol from this query.
 If no ticker is mentioned, return 'SPY' as default.
@@ -207,6 +220,7 @@ def build_finance_graph():
 
 
 # ── Main entry point ──────────────────────────────────────────
+@traceable(name="finance_assistant", run_type="chain")
 def run_finance_assistant(
     query: str,
     user_id: str = "default",
@@ -239,14 +253,16 @@ def run_finance_assistant(
     # ══════════════════════════════════════════════════════════
     # LAYER 1: Existing regex security gate (fast, no LLM cost)
     # ══════════════════════════════════════════════════════════
-    is_allowed, message = security_check(query, user_id)
+    with timed_step("regex_security"):
+        is_allowed, message = security_check(query, user_id)
     if not is_allowed:
         return message, {"layer": "regex", "blocked": True, "reason": message}
 
     # ══════════════════════════════════════════════════════════
     # LAYER 2A: LLM input security (injection + multi-turn)
     # ══════════════════════════════════════════════════════════
-    is_allowed, llm_message, input_results = run_input_security(query, history)
+    with timed_step("llm_input_security"):
+        is_allowed, llm_message, input_results = run_input_security(query, history)
     risk_summary = get_session_risk_summary(input_results)
 
     if not is_allowed:
@@ -278,7 +294,8 @@ def run_finance_assistant(
         "ticker":   None,
         "error":    None,
     }
-    result   = graph.invoke(initial_state)
+    with timed_step("agent_graph"):
+        result = graph.invoke(initial_state)
     response = result["response"]
 
     log_usage("workflow", "Query processed",
@@ -287,7 +304,8 @@ def run_finance_assistant(
     # ══════════════════════════════════════════════════════════
     # LAYER 2B: LLM output security (response safety evaluation)
     # ══════════════════════════════════════════════════════════
-    is_safe, final_response, output_result = run_output_security(query, response)
+    with timed_step("llm_output_security"):
+        is_safe, final_response, output_result = run_output_security(query, response)
 
     # Merge output result into risk summary
     all_results = input_results + [output_result]
